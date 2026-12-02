@@ -24,17 +24,8 @@ case class RMEConfigPortIO(params: RelMemParams) extends Bundle
     val EphemeralRegionConfig_Start = Output(Vec(params.maxConfigs, UInt(47.W))) 
     val EphemeralRegionConfig_Size = Output(Vec(params.maxConfigs, UInt(log2Ceil(params.rmeAddressSize).W))) 
     val EphemeralRegionConfig_PhysStart = Output(Vec(params.maxConfigs, UInt(47.W)))
+    val Composed = Output(Vec(params.maxConfigs, Bool()))
+    val ComposedTarget = Output(Vec(params.maxConfigs, UInt(log2Ceil(params.maxConfigs).W)))
 }
 
 
-
-class ConfigurationPortRME(params: RelMemParams, RMEDevice : Device, instance: Int)(implicit p: Parameters)
-{
-    
-
-
-
- 
-    
-
-}

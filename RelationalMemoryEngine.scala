@@ -52,6 +52,14 @@ case class RelMemParams (
 
 case object RMEKey extends Field[Option[RelMemParams]](None)
 
+
+
+
+
+
+
+
+
 class RME(params: RelMemParams)(implicit p: Parameters) extends LazyModule
 {
 
@@ -61,7 +69,7 @@ class RME(params: RelMemParams)(implicit p: Parameters) extends LazyModule
     
     }
     
-
+    
 
     
     /*
@@ -170,6 +178,8 @@ class RME(params: RelMemParams)(implicit p: Parameters) extends LazyModule
         val r_FrameOffset = RegInit(0.U(32.W))
         val r_Reset = RegInit(false.B)
         val r_EnableRME = RegInit(false.B)
+        val r_composed = RegInit(VecInit(Seq.fill(params.maxConfigs)(false.B)))
+        val r_composedTarget = RegInit(VecInit(Seq.fill(params.maxConfigs)(0.U(log2Ceil(params.maxConfigs).W))))
 
 
         val perfDTU = RegInit(0.U(64.W)) // track total DTU requests
@@ -263,6 +273,16 @@ class RME(params: RelMemParams)(implicit p: Parameters) extends LazyModule
       val mmio_EphemeralRegionConfig_PhysStart = r_EphemeralRegionConfig_PhysStart.zipWithIndex.map {case (reg, i) => 
           (i * 0x8 + 2*params.maxConfigs*0x8 + 0x400) -> Seq(RegField(reg.getWidth, reg, RegFieldDesc(s"r_EphemeralRegionConfig_PhysStart${i}", "r_EphemeralRegionConfig_PhysStart")))    
       }
+      val mmio_composed = r_composed.zipWithIndex.map {case (reg, i) =>
+          (i * 0x8 + 3*params.maxConfigs*0x8 + 0x400) -> Seq(RegField(reg.getWidth, reg, RegFieldDesc(s"r_composed${i}", "r_composed")))
+      }
+      val mmio_composedTarget = r_composedTarget.zipWithIndex.map {case (reg, i) =>
+          (i * 0x8 + 4*params.maxConfigs*0x8 + 0x400) -> Seq(RegField(reg.getWidth, reg, RegFieldDesc(s"r_composedTarget${i}", "r_composedTarget")))
+      }
+
+
+
+      
       val dtu_access_reg = Seq((0xf00) -> Seq(RegField(perfDTU.getWidth, perfDTU, RegFieldDesc("perfDTU", "perfDTU"))))
       val nondtu_access_reg = Seq((0xf08) -> Seq(RegField(perfNonDTU.getWidth, perfNonDTU, RegFieldDesc("perfNonDTUl", "perfNonDTU"))))
       val prefetch_access_reg = Seq((0xf10) -> Seq(RegField(perfPrefetchUnit.getWidth, perfPrefetchUnit, RegFieldDesc("perfPreDTU", "perfPreDTU"))))
@@ -272,7 +292,7 @@ class RME(params: RelMemParams)(implicit p: Parameters) extends LazyModule
 
       val mmreg = mmio_Enable ++ mmio_RowSize ++ mmio_RowCount ++ mmio_EnabledColumnCount ++ 
                   mmio_ColumnWidth ++ mmio_ColumnOffsets ++ mmio_FrameOffset ++ mmio_Reset ++ perfCounters ++
-                  mmio_EphemeralConfigStart ++ mmio_EphemeralConfigSize ++ mmio_EphemeralRegionConfig_PhysStart ++ dtu_access_reg ++ nondtu_access_reg ++ prefetch_access_reg ++ llcport_access_reg
+                  mmio_EphemeralConfigStart ++ mmio_EphemeralConfigSize ++ mmio_EphemeralRegionConfig_PhysStart ++ mmio_composed ++ mmio_composedTarget ++ dtu_access_reg ++ nondtu_access_reg ++ prefetch_access_reg ++ llcport_access_reg
       val regmap = ctlnode.regmap(mmreg: _*)
       mmreg.foreach { case (addr, fields) =>
           //  println(f"DTU MMIO reg @ 0x$addr%x : ${fields.map(_.desc.get.name).mkString(", ")}")
@@ -287,6 +307,8 @@ class RME(params: RelMemParams)(implicit p: Parameters) extends LazyModule
       config.EphemeralRegionConfig_PhysStart := r_EphemeralRegionConfig_PhysStart
       config.EphemeralRegionConfig_Size := r_EphemeralRegionConfig_Size
       config.EphemeralRegionConfig_Start := r_EphemeralRegionConfig_Start
+      config.Composed := r_composed
+      config.ComposedTarget := r_composedTarget
 
       for (i <- 0 until r_ColumnOffsets.length)
       {
@@ -307,6 +329,10 @@ class RME(params: RelMemParams)(implicit p: Parameters) extends LazyModule
           { 
               r_ColumnOffsets(i) := 0.U
           }
+
+          r_composed.map{composed => composed := false.B}
+
+
       }
 
     for (i <- 1 until nClients)
@@ -408,30 +434,42 @@ class RME(params: RelMemParams)(implicit p: Parameters) extends LazyModule
       
 
       val dtu_cached_in_a = Wire(Decoupled(new TLBundleA(cachedParams)))
-      when (cachedRegionIn.a.fire)
-      {
-      //  SynthesizePrintf("cachedRegionIn.a.fire %d\n", cachedRegionIn.a.bits.source)
-      }
-      
 
 
 
-      
+
+    
     dtu_cached_in_a.bits  := cachedRegionIn.a.bits
     dtu_cached_in_a.valid := cachedRegionIn.a.valid
     cachedRegionIn.a.ready := dtu_cached_in_a.ready
 
-    val trapperArb = Module(new RRArbiter(
-      chiselTypeOf(dtu_cached_in_a.bits), 2
+
+    /*
+      TRAPPER ROUTING LOGIC
+    */
+    val trapperInInternalArb = Module(new RRArbiter(
+      TrapperInboundRequestIO(cachedParams, params), params.maxConfigs+1
     ))
 
-    trapperArb.io.in(0) <> dtu_cached_in_a
+    trapperInInternalArb.io.in(params.maxConfigs).bits.InternalFetchUnitSrc := (params.maxConfigs).U // set it to the highest so we can keep config bits inside request descriptors
+    trapperInInternalArb.io.in(params.maxConfigs).bits.TLInA := dtu_cached_in_a.bits
+    trapperInInternalArb.io.in(params.maxConfigs).valid := dtu_cached_in_a.valid
+    dtu_cached_in_a.ready := trapperInInternalArb.io.in(params.maxConfigs).ready 
+    val trapperToFetchBitVec = fetch_units.zipWithIndex.map { case (fu, i) =>
+      val trapperSelected = trapper.io.InternalFetchUnitReply.bits.InternalFetchUnitSrc === i.U
+      trapperInInternalArb.io.in(i) <> fu.io.TrapperOutReq
+      fu.io.TrapperInReply.valid := trapper.io.InternalFetchUnitReply.valid && trapperSelected
+      fu.io.TrapperInReply.bits := trapper.io.InternalFetchUnitReply.bits
+      trapperSelected && fu.io.TrapperInReply.ready
+    }
+    trapper.io.InternalFetchUnitReply.ready := trapperToFetchBitVec.reduce(_ || _)
+
+
     //trapperArb.io.in(1) <> other_cached_in_a
 
     trapper.io.Config := config
-    trapper.io.TLInA <> trapperArb.io.out
-
-      cachedRegionIn.d <> trapper.io.TLInD
+    trapper.io.InA <> trapperInInternalArb.io.out
+    cachedRegionIn.d <> trapper.io.TLInD
 
 
 
@@ -542,26 +580,26 @@ class RME(params: RelMemParams)(implicit p: Parameters) extends LazyModule
         req.Config := config
       }
 
-
-      val packer_backpressure = RegInit(
-        VecInit(params.packerCounts.map(count =>
-          0.U(math.max(1, log2Ceil(count + 1)).W))
-        )
-      )
-
-
-      packer_backpressure.zipWithIndex.foreach { case (reg, i) =>
-        reg := reg + (requestors(i).FetchUnit.fire && requestors(i).first) - (control_unit.io.PackerRetired === i.U && control_unit.io.TrapperPort.fire)
+      val descriptorRouter = Module(new DescriptorRouter(params))
+      requestors.zipWithIndex.foreach { case (req, client) =>
+        descriptorRouter.io.ClientRequests(client) <> req.DescriptorClientRequest
+        req.DescriptorServerResponse <> descriptorRouter.io.ClientResponses(client)
+      }
+      fetch_units.zipWithIndex.foreach { case (fetch, server) =>
+        fetch.io.DescriptorClientRequest <> descriptorRouter.io.ServerRequests(server)
+        descriptorRouter.io.ServerResponses(server) <> fetch.io.DescriptorServerResponse
       }
 
 
       // Each pipeline arbitrates only its own demand and prefetch descriptors.
+      // Reserve the actual packer when the first demand descriptor is accepted,
+      // including the downstream arbiter/directory/fetch readiness in that event.
       val localRequestArbs = Seq.tabulate(params.maxConfigs) { configIndex =>
         val arb = Module(new RRArbiter(requestors.head.FetchUnit.bits.cloneType, 2))
-        val packer_can_accomodate = (packer_backpressure(configIndex) < params.packerCounts(configIndex).U || !requestors(configIndex).first)
-        arb.io.in(0).bits := requestors(configIndex).FetchUnit.bits
-        requestors(configIndex).FetchUnit.ready := arb.io.in(0).ready && packer_can_accomodate
-        arb.io.in(0).valid := requestors(configIndex).FetchUnit.valid && packer_can_accomodate
+        val allocation = Module(new PackerAllocationGate(params, inMaxID, outMaxID, configIndex))
+        allocation.io.Request <> requestors(configIndex).FetchUnit
+        arb.io.in(0) <> allocation.io.Out
+        control_unit.io.PackerAllocation(configIndex) <> allocation.io.Allocation
         arb.io.in(1) <> prefetch_units(configIndex).FetchUnit.ToFetchUnit
         arb
       }

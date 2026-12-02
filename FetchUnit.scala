@@ -19,6 +19,7 @@ case class RequestTableEntry(inMaxID : Int, outMaxID : Int, nExtractDesc : Int, 
     val extractionDescriptorsValid = Vec(nExtractDesc, Bool())
     //val activeDesc = UInt(log2Ceil(nExtractDesc+1).W)
     val active = Bool()
+    val frozen = Bool()
 }
 
 
@@ -30,8 +31,9 @@ case class FetchUnitControlPort(tlParams : TLBundleParameters, inMaxID : Int, ou
 
 
 // Independent readiness query; it never allocates a packer.
-case class PackerAdmissionQuery(inMaxID: Int) extends Bundle {
+case class PackerAdmissionQuery(inMaxID: Int, params: RelMemParams) extends Bundle {
     val baseID = Output(UInt(log2Ceil(inMaxID).W))
+    val ParentSrc = Output(UInt(log2Ceil(1 + params.nFetchUnits).W))
     val ready = Input(Bool())
 }
 
@@ -64,20 +66,78 @@ class FetchDirectoryArbiter(params: RelMemParams, inMaxID: Int, outMaxID: Int) e
     }
 }
 
-case class FetchUnitIO(tlInParams: TLBundleParameters, tlOutParams: TLBundleParameters, inMaxID : Int, outMaxID : Int, dataRegWidth : Int, toCacheParams: TLBundleParameters, params: RelMemParams) extends Bundle
+case class DescriptorServerRequestState(params: RelMemParams) extends Bundle {
+    val SourceIDWidth = 16 // I am not sure at the moment what this needs to be, we can track later with Codex
+    val FetchUnitDescriptorLoc = Output(UInt(log2Ceil(params.nFetchUnits).W))
+    val TargetServer = Output(UInt(log2Ceil(params.maxConfigs).W))
+    val ClientID = Output(UInt(log2Ceil(params.maxConfigs).W))
+}
+
+case class DescriptorServerRequestResponse(params: RelMemParams, nExtractDesc: Int) extends Bundle {
+    /*
+        So I believe that we can get away with only sending these back to the requestor.
+
+        Since we already align each extraction descriptor with its position in the corresponding packed line
+    */
+    val extractionDescriptorsValid = Vec(nExtractDesc, Bool())
+    val TargetClient = Output(UInt(log2Ceil(params.maxConfigs).W))
+}
+
+
+// Requests select a FetchUnit; its saved client tag selects the return path.
+class DescriptorRouter(params: RelMemParams, nExtractDesc: Int = 16) extends Module {
+    val io = IO(new Bundle {
+        val ClientRequests = Flipped(Vec(params.maxConfigs, Decoupled(new DescriptorServerRequestState(params))))
+        val ServerRequests = Vec(params.maxConfigs, Decoupled(new DescriptorServerRequestState(params)))
+        val ServerResponses = Flipped(Vec(params.maxConfigs, Decoupled(new DescriptorServerRequestResponse(params, nExtractDesc))))
+        val ClientResponses = Vec(params.maxConfigs, Decoupled(new DescriptorServerRequestResponse(params, nExtractDesc)))
+    })
+    val requestArbs = Seq.fill(params.maxConfigs)(Module(
+        new RRArbiter(new DescriptorServerRequestState(params), params.maxConfigs)))
+    val responseArbs = Seq.fill(params.maxConfigs)(Module(
+        new RRArbiter(new DescriptorServerRequestResponse(params, nExtractDesc), params.maxConfigs)))
+    for (server <- 0 until params.maxConfigs) {
+        io.ServerRequests(server) <> requestArbs(server).io.out
+        for (client <- 0 until params.maxConfigs) {
+            val request = io.ClientRequests(client)
+            requestArbs(server).io.in(client).bits := request.bits
+            requestArbs(server).io.in(client).valid := request.valid && request.bits.TargetServer === server.U
+        }
+        val response = io.ServerResponses(server)
+        response.ready := VecInit((0 until params.maxConfigs).map(client =>
+            response.bits.TargetClient === client.U && responseArbs(client).io.in(server).ready)).asUInt.orR
+        when (response.valid) { assert(response.bits.TargetClient < params.maxConfigs.U) }
+    }
+    for (client <- 0 until params.maxConfigs) {
+        io.ClientResponses(client) <> responseArbs(client).io.out
+        for (server <- 0 until params.maxConfigs) {
+            val response = io.ServerResponses(server)
+            responseArbs(client).io.in(server).bits := response.bits
+            responseArbs(client).io.in(server).valid := response.valid && response.bits.TargetClient === client.U
+        }
+        val request = io.ClientRequests(client)
+        request.ready := VecInit((0 until params.maxConfigs).map(server =>
+            request.bits.TargetServer === server.U && requestArbs(server).io.in(client).ready)).asUInt.orR
+        when (request.valid) {
+            assert(request.bits.TargetServer < params.maxConfigs.U)
+            assert(request.bits.ClientID === client.U)
+        }
+    }
+}
+
+case class FetchUnitIO(tlInParams: TLBundleParameters, tlOutParams: TLBundleParameters, inMaxID : Int, outMaxID : Int, dataRegWidth : Int, toCacheParams: TLBundleParameters, params: RelMemParams, nExtractDesc: Int) extends Bundle
 {
 
     
 
-// Requestor Port
+        // Requestor Port
         val Requestor = Flipped(Decoupled(new RequestorFetchUnitPort(inMaxID, outMaxID, params))) // Receive address to request from the Requestor Module]
+        val DescriptorClientRequest = Flipped(Decoupled(new DescriptorServerRequestState(params)))
+        val DescriptorServerResponse = Decoupled(new DescriptorServerRequestResponse(params, nExtractDesc))
+
+        
         val Config = Flipped(RMEConfigPortIO(params))
         val Prefetch = Flipped(new FetchUnitPrefetchUnitPort(inMaxID, outMaxID, params))
-        //val FetchReq = Flipped(Decoupled(Output(new TLBundleA(tlInEdge.bundle))))
-        //val isBaseRequest = Flipped(Output(Bool()))
-        //val Requestor_isBaseRequest = Flipped(Decoupled(Bool()))
-        //val Requestor_FetchReq = Flipped(Decoupled(new TLBundleA(tlInEdge.bundle)))
-
 
         // LLC Port
         val IncomingReqInCache = Input(Bool())
@@ -93,19 +153,27 @@ case class FetchUnitIO(tlInParams: TLBundleParameters, tlOutParams: TLBundlePara
         // DRAM Port
         val OutReq = Decoupled(new TLBundleA(tlOutParams)) // send outbound memory requests to DRAM
         val inReply = Flipped(Decoupled(new TLBundleD(tlOutParams))) // receive inbound data from DRAM
+        // InternalFetchUnitSrc identifies this fetch unit. TLInA.source is a local
+        // table index, returned unchanged as TileLinkSrc with the packed line.
+        val TrapperOutReq = Decoupled(Output(new TrapperInboundRequestIO(tlInParams, params)))
+        val TrapperInReply = Flipped(Decoupled(new TrapperFetchUnitReply(tlInParams, params)))
         // Control Unit Port
         val ControlUnit = Decoupled(FetchUnitControlPort(tlInParams, inMaxID, outMaxID, dataRegWidth, params = params))
-        val PackerAdmission = Vec(2, new PackerAdmissionQuery(inMaxID))
+        val PackerAdmission = Vec(2, new PackerAdmissionQuery(inMaxID, params))
         val PrefetchReady = Input(Vec(params.maxConfigs, Bool()))
 
 }
 
 
 
-
-
 class FetchUnitRME(params: RelMemParams, tlOutEdge: TLEdgeOut, cachedRegionEdge: TLEdgeIn,
     toCacheOutTLInEdge: TLEdgeOut, instance: Int)(implicit p: Parameters) extends Module {
+
+
+
+                // Maximum coalescable requests
+        val nExtractDesc = 16
+        val FREE_REQ_ENTRY = nExtractDesc+1
 
         val toCacheTLParams = toCacheOutTLInEdge.bundle
 
@@ -120,7 +188,11 @@ class FetchUnitRME(params: RelMemParams, tlOutEdge: TLEdgeOut, cachedRegionEdge:
         val sourceOffset = params.fetchOffset(instance)
         require(params.nFetchUnits <= (outMaxID + 1) / 2,
             "DTU fetch IDs must fit in the expanded source-ID space")
-        val io = IO(new FetchUnitIO(tlInParams, tlOutParams, inMaxID, outMaxID, dataRegWidth, toCacheTLParams, params)).suggestName(s"fetchunitio_$instance")
+        require(BigInt(nEntries) <= (BigInt(1) << tlInParams.sourceBits),
+            "Local fetch entry IDs must fit in Trapper TileLinkSrc")
+        val io = IO(new FetchUnitIO(tlInParams, tlOutParams, inMaxID, outMaxID, dataRegWidth, toCacheTLParams, params, nExtractDesc)).suggestName(s"fetchunitio_$instance")
+
+
 
         io.OutReq.valid := false.B
         io.OutReq.bits := 0.U.asTypeOf(new TLBundleA(tlOutParams))
@@ -128,9 +200,9 @@ class FetchUnitRME(params: RelMemParams, tlOutEdge: TLEdgeOut, cachedRegionEdge:
         io.LLCOutReq.valid := false.B
         io.LLCOutReq.bits := 0.U.asTypeOf(new TLBundleA(toCacheTLParams))
 
-        // Maximum coalescable requests
-        val nExtractDesc = 16
-        val FREE_REQ_ENTRY = nExtractDesc+1
+        io.TrapperOutReq.valid := false.B
+        io.TrapperOutReq.bits := 0.U.asTypeOf(io.TrapperOutReq.bits)
+
 
 
         // Request Table Init //
@@ -144,6 +216,7 @@ class FetchUnitRME(params: RelMemParams, tlOutEdge: TLEdgeOut, cachedRegionEdge:
             ed.pos   := 0.U
             ed
         })
+        emptyEntry.frozen := false.B
         emptyEntry.active := false.B
         emptyEntry.extractionDescriptorsValid := VecInit(Seq.fill(nExtractDesc)(false.B))
         //emptyEntry.activeDesc := 0.U
@@ -155,7 +228,7 @@ class FetchUnitRME(params: RelMemParams, tlOutEdge: TLEdgeOut, cachedRegionEdge:
         /*
             DATA REGISTERS
         */
-        val dataReg = RegInit(0.U(512.W)) // store a single cache line we get from DRAM
+        val dataReg = RegInit(0.U(512.W)) // shared by DRAM beats and packed Trapper replies
         val dataReg2 = RegInit(0.U(512.W)) // store a single cache line we get from DRAM
         val receivingEntry = RegInit(0.U(math.max(1, log2Ceil(nEntries)).W))
         val receivingEntry2 = RegInit(0.U(math.max(1, log2Ceil(nEntries)).W))
@@ -186,7 +259,7 @@ class FetchUnitRME(params: RelMemParams, tlOutEdge: TLEdgeOut, cachedRegionEdge:
 
         def GetCoalesceVec(incomingDesc: RequestDescriptor) : Vec[Bool] = {
             VecInit(requestTable.zipWithIndex.map{ case (entry,i) =>
-                entry.active && (entry.descriptor.addr === incomingDesc.addr) && (incomingDesc.dst.asUInt === 0.U) && (entry.descriptor.dst.asUInt === 0.U) && (entry.descriptor.baseID === incomingDesc.baseID) && !(receivingEntry === i.U && dataRegFull) && !(receivingEntry2 === i.U && dataReg2Full)
+                entry.active && !entry.frozen && (entry.descriptor.addr === incomingDesc.addr) && (incomingDesc.dst.asUInt === 0.U) && (entry.descriptor.dst.asUInt === 0.U) && (entry.descriptor.baseID === incomingDesc.baseID) && (entry.descriptor.ParentSrc === incomingDesc.ParentSrc) && !(receivingEntry === i.U && dataRegFull) && !(receivingEntry2 === i.U && dataReg2Full)
             })
         }
 
@@ -278,6 +351,53 @@ class FetchUnitRME(params: RelMemParams, tlOutEdge: TLEdgeOut, cachedRegionEdge:
         }
 
 
+        def ExtractionDescriptorsCompress(tableEntry: RequestTableEntry): Vec[Bool] = {
+            VecInit((0 until nExtractDesc).map { position =>
+                tableEntry.extractionDescriptors
+                    .zip(tableEntry.extractionDescriptorsValid)
+                    .map { case (descriptor, valid) =>
+                        val pos = descriptor.start >> io.Config.ColumnWidths
+                        valid && (pos === position.U)
+                    }
+                    .reduce(_ || _)
+            })
+        }
+
+
+        val s_IDLE :: s_RECEIVED :: Nil = Enum(2)
+        val s_DescriptorServerState = RegInit(s_IDLE)
+
+        val descriptorReqClientTarget = io.DescriptorClientRequest.bits.FetchUnitDescriptorLoc
+        val r_descriptorReqClientTarget = RegInit(0.U(log2Ceil(params.nFetchUnits).W))
+        val targetClient = RegInit(0.U(log2Ceil(params.maxConfigs).W))
+
+        io.DescriptorClientRequest.ready := false.B
+        io.DescriptorServerResponse.valid := false.B
+        io.DescriptorServerResponse.bits := 0.U.asTypeOf(io.DescriptorServerResponse.bits)
+        switch (s_DescriptorServerState)
+        {
+            is (s_IDLE) {
+                when (io.DescriptorClientRequest.fire) {
+                    assert(descriptorReqClientTarget < nEntries.U)
+                    requestTable(descriptorReqClientTarget).frozen := true.B
+                    r_descriptorReqClientTarget := descriptorReqClientTarget
+                    s_DescriptorServerState := s_RECEIVED
+                    targetClient := io.DescriptorClientRequest.bits.ClientID
+                }
+                io.DescriptorClientRequest.ready := true.B
+            }
+
+            is (s_RECEIVED) {
+                val tableEntry = requestTable(r_descriptorReqClientTarget)
+                val compressed = ExtractionDescriptorsCompress(tableEntry)
+                io.DescriptorServerResponse.bits.extractionDescriptorsValid := compressed
+                io.DescriptorServerResponse.valid := true.B
+                io.DescriptorServerResponse.bits.TargetClient := targetClient
+                when (io.DescriptorServerResponse.fire) {
+                    s_DescriptorServerState := s_IDLE
+                }
+            }
+        }
 
         /*
             When we have an incoming request we have 3 options:
@@ -360,15 +480,31 @@ class FetchUnitRME(params: RelMemParams, tlOutEdge: TLEdgeOut, cachedRegionEdge:
             val toDTUCond = isDTUAddr && AddrIsValidConfig(descriptorAddr, descriptorConfig)
             outReqToCache := DescriptorToCacheReq(requestTable(outReqEntryToSend).descriptor, sourceOffset.U +& outReqEntryToSend, toDTUCond)
 
-            val ReqIsToCache = Mux(firstWaitCycle, io.IncomingReqInCache || toDTUCond, hasOutReqToCache) 
-            hasOutReqToCache := Mux(firstWaitCycle, Mux((io.OutReq.fire || io.LLCOutReq.fire), false.B, ReqIsToCache), ReqIsToCache && (!io.OutReq.fire && !io.LLCOutReq.fire))
+            val descriptor = requestTable(outReqEntryToSend).descriptor
+            // A directory hit takes precedence over internal/composition routing.
+            // Retain the one-cycle directory decision until the request is accepted.
+            val ReqIsToCache = Mux(firstWaitCycle, io.IncomingReqInCache, hasOutReqToCache)
+            val ReqIsToTrapper = !ReqIsToCache &&
+                (descriptor.ParentSrc < params.maxConfigs.U || descriptor.dst === DESTINATION.COMPOSITION)
+            val requestSent = io.OutReq.fire || io.LLCOutReq.fire || io.TrapperOutReq.fire
+            hasOutReqToCache := ReqIsToCache && !requestSent
             firstWaitCycle := false.B
 
-            io.OutReq.valid := hasOutReqToSend && !ReqIsToCache
+            io.OutReq.valid := hasOutReqToSend && !ReqIsToCache && !ReqIsToTrapper
             io.OutReq.bits := outReq
 
             io.LLCOutReq.valid := hasOutReqToSend && ReqIsToCache
             io.LLCOutReq.bits := outReqToCache
+
+            io.TrapperOutReq.valid := hasOutReqToSend && ReqIsToTrapper
+            // Preserve the parent's source in the table, but return this new
+            // request to the fetch unit that owns its local TileLink source ID.
+            io.TrapperOutReq.bits.InternalFetchUnitSrc := instance.U
+            io.TrapperOutReq.bits.TLInA.opcode := TLMessages.Get
+            io.TrapperOutReq.bits.TLInA.size := 6.U
+            io.TrapperOutReq.bits.TLInA.source := outReqEntryToSend
+            io.TrapperOutReq.bits.TLInA.address := descriptor.addr
+            io.TrapperOutReq.bits.TLInA.mask := Fill(tlInParams.dataBits / 8, 1.U(1.W))
 
 
             when (hasOutReqToSend && io.OutReq.fire) {
@@ -376,7 +512,7 @@ class FetchUnitRME(params: RelMemParams, tlOutEdge: TLEdgeOut, cachedRegionEdge:
             }
 
             val (a_first, a_last, a_done) = tlOutEdge.firstlast(io.OutReq)
-            hasOutReqToSend := !io.OutReq.fire && !io.LLCOutReq.fire
+            hasOutReqToSend := !requestSent
         }
         /*
             Basically we need to figure out if we can reuse the same src scheme for requests into the cache.
@@ -417,8 +553,19 @@ class FetchUnitRME(params: RelMemParams, tlOutEdge: TLEdgeOut, cachedRegionEdge:
         val LLCInReplyActive = RegInit(false.B)
 
         val dramDrained = Wire(Bool())
-        // Accept the next line's first beat while forwarding the buffered line.
-        io.inReply.ready := !dataRegFull || dramDrained
+        // Share the assembled-line buffer without interleaving a Trapper reply
+        // into a partial DRAM line. Alternate contenders at line boundaries.
+        val preferDRAMReply = RegInit(true.B)
+        val replyBufferReady = !dataRegFull || dramDrained
+        io.inReply.ready := replyBufferReady &&
+            (DRAMInReplyActive || !io.TrapperInReply.valid || preferDRAMReply)
+        io.TrapperInReply.ready := replyBufferReady && !DRAMInReplyActive &&
+            (!io.inReply.valid || !preferDRAMReply)
+        when (io.inReply.fire) {
+            DRAMInReplyActive := !d_last
+            when (d_last) { preferDRAMReply := false.B }
+        }
+        when (io.TrapperInReply.fire) { preferDRAMReply := true.B }
         io.LLCInReply.ready := !dataReg2Full 
 
         when (io.inReply.fire) {
@@ -440,6 +587,16 @@ class FetchUnitRME(params: RelMemParams, tlOutEdge: TLEdgeOut, cachedRegionEdge:
         when (d_first_cache && io.LLCInReply.fire) {
             receivingEntry2  := io.LLCInReply.bits.source - sourceOffset.U
         }
+        when (io.TrapperInReply.valid) {
+            assert(io.TrapperInReply.bits.TileLinkSrc < nEntries.U)
+        }
+        when (io.TrapperInReply.fire) {
+            val entry = Wire(UInt(math.max(1, log2Ceil(nEntries)).W))
+            entry := io.TrapperInReply.bits.TileLinkSrc
+            assert(requestTable(entry).active)
+            assert(io.TrapperInReply.bits.InternalFetchUnitSrc === instance.U)
+            receivingEntry := entry
+        }
 
 
         // shift in new data
@@ -452,12 +609,18 @@ class FetchUnitRME(params: RelMemParams, tlOutEdge: TLEdgeOut, cachedRegionEdge:
         val llcEntry = requestTable(receivingEntry2)
         io.PackerAdmission(0).baseID := dramEntry.descriptor.baseID
         io.PackerAdmission(1).baseID := llcEntry.descriptor.baseID
+        io.PackerAdmission(0).ParentSrc := dramEntry.descriptor.ParentSrc
+        io.PackerAdmission(1).ParentSrc := llcEntry.descriptor.ParentSrc
+
+        def goesToControl(entry: RequestTableEntry): Bool =
+            entry.descriptor.dst === DESTINATION.CONTROL_UNIT ||
+                entry.descriptor.dst === DESTINATION.COMPOSITION
 
         def canAdvance(entry: RequestTableEntry, packerReady: Bool): Bool = {
             val prefetchReady = VecInit((0 until params.maxConfigs).map { i =>
                 io.PrefetchReady(i) && entry.descriptor.requestPlacement === i.U
             }).asUInt.orR
-            Mux(entry.descriptor.dst === DESTINATION.CONTROL_UNIT,
+            Mux(goesToControl(entry),
                 packerReady, prefetchReady)
         }
 
@@ -485,10 +648,11 @@ class FetchUnitRME(params: RelMemParams, tlOutEdge: TLEdgeOut, cachedRegionEdge:
         )
 
         dataReg := Mux(io.inReply.fire, Cat(shiftNewData, (dataReg >> dataWidth)((dataReg.getWidth - 1)-dataWidth, 0)), dataReg)
+        when (io.TrapperInReply.fire) { dataReg := io.TrapperInReply.bits.data }
         dataRegFull := (dataRegFull && !dramDrained) ||
-            (d_last && io.inReply.fire)
+            (d_last && io.inReply.fire) || io.TrapperInReply.fire
 
-        io.ControlUnit.valid := hasFullData && currTableEntry.descriptor.dst === DESTINATION.CONTROL_UNIT
+        io.ControlUnit.valid := hasFullData && goesToControl(currTableEntry)
         io.ControlUnit.bits.reqTableEntry := currTableEntry
         io.ControlUnit.bits.data := fullDataToSend
 

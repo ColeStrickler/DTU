@@ -18,8 +18,29 @@ import freechips.rocketchip.subsystem.Attachable
 import _root_.subsystem.rme.ConditionalDemuxA
 
 
+case class TrapperFetchUnitReply(tlInParams: TLBundleParameters, params: RelMemParams) extends Bundle {
+    val srcBits = log2Ceil(1 + params.nFetchUnits)
+    val InternalFetchUnitSrc = Output(UInt(srcBits.W)) // which fetch unit we are replying to
+    val data = Output(UInt(512.W))
+    val TileLinkSrc =  Output(UInt(tlInParams.sourceBits.W))
+}
 
 
+case class TrapperInboundRequestIO(tlInParams: TLBundleParameters, params: RelMemParams) extends Bundle {
+    val srcBits = log2Ceil(1 + params.nFetchUnits)
+
+    val TLInA = Input(new TLBundleA(tlInParams))
+    val InternalFetchUnitSrc = Input(UInt(srcBits.W))
+    /* 
+        We can provisionally use the Src bits to say hey, we need to send this back to the cache, or an
+        internal fetch unit
+
+
+        We will add another port inside the trapper that lets us reply to the Fetch Units
+     */
+
+
+}
 
 class TrapperRME(params: RelMemParams, tlInEdge: TLEdgeIn, tlOutEdge: TLEdgeOut, tlInBundle: TLBundle, instance: Int)(
     implicit p: Parameters) extends Module {
@@ -78,19 +99,20 @@ class TrapperRME(params: RelMemParams, tlInEdge: TLEdgeIn, tlOutEdge: TLEdgeOut,
 
    // val tlInBeats = tlInEdge.numBeats(tlInBundle.a.bits)
     val io = IO(new Bundle {
-        val TLInA = Flipped(DecoupledIO(new TLBundleA(tlInParams)))
+        val InA = Flipped(DecoupledIO(new TrapperInboundRequestIO(tlInParams, params)))
         val TLInD = DecoupledIO(new TLBundleD(tlInParams))
         val Config = Flipped(RMEConfigPortIO(params))
+        val InternalFetchUnitReply = DecoupledIO(new TrapperFetchUnitReply(tlInParams, params))
 
 
 
         val Requestor = new RequestorTrapperPort(tlInParams, params)
-        val ControlUnit = Flipped(DecoupledIO(ControlUnitTrapperPort(tlInParams, inMaxID)))
+        val ControlUnit = Flipped(DecoupledIO(ControlUnitTrapperPort(tlInParams, inMaxID, params)))
 
     }).suggestName(s"trapper_$instance")
         
     val ticket_dispenser = RegInit(0.U(16.W))
-    ticket_dispenser := Mux(io.TLInA.fire, ticket_dispenser + 1.U, ticket_dispenser)
+    ticket_dispenser := Mux(io.InA.fire, ticket_dispenser + 1.U, ticket_dispenser)
 
     
 
@@ -101,10 +123,10 @@ class TrapperRME(params: RelMemParams, tlInEdge: TLEdgeIn, tlOutEdge: TLEdgeOut,
     */
        val matchedConfig = Wire(UInt(log2Ceil(params.maxConfigs).W))
         matchedConfig := 0.U
-        val (mconfig, nhits) =  CheckConfigHit(io.TLInA.bits.address)
+        val (mconfig, nhits) =  CheckConfigHit(io.InA.bits.TLInA.address)
 
         matchedConfig := mconfig
-        when (io.TLInA.fire)
+        when (io.InA.fire)
         {
             
 //             SynthesizePrintf("io.TLInA.address 0x%x --> %d ticket: %d --> config %d\n", io.TLInA.bits.address, io.TLInA.bits.source, ticket_dispenser, matchedConfig)
@@ -134,9 +156,10 @@ class TrapperRME(params: RelMemParams, tlInEdge: TLEdgeIn, tlOutEdge: TLEdgeOut,
 
        
 
-        io.Requestor.trapperReq.valid := io.TLInA.valid // I think we should also send this to the control unit to store metadata
-        io.TLInA.ready := io.Requestor.trapperReq.ready
-        io.Requestor.trapperReq.bits.BaseRequest := io.TLInA.bits
+        io.Requestor.trapperReq.valid := io.InA.valid // I think we should also send this to the control unit to store metadata
+        io.InA.ready := io.Requestor.trapperReq.ready
+        io.Requestor.trapperReq.bits.BaseRequest := io.InA.bits.TLInA
+        io.Requestor.trapperReq.bits.src := io.InA.bits.InternalFetchUnitSrc
         io.Requestor.trapperReq.bits.configMatch := matchedConfig
        // io.Requestor.trapperReq.bits.ticket := ticket_dispenser
 
@@ -163,13 +186,24 @@ class TrapperRME(params: RelMemParams, tlInEdge: TLEdgeIn, tlOutEdge: TLEdgeOut,
         val currentRequest = Wire(Decoupled(new TLBundleD(tlInParams)))
         val (d_first, d_last, d_done, beatCount, count) = tlInEdge.firstlast2(currentRequest)
         val currentlyBeating = RegInit(false.B)
+        // Internal completions hold a full line independently of the external
+        // TileLink serializer. Only the selected destination consumes a line.
+        val internalReplies = Module(new Queue(new TrapperFetchUnitReply(tlInParams, params), 1))
+        val internalCompletion = io.ControlUnit.bits.ParentSrc < params.maxConfigs.U
+        internalReplies.io.enq.valid := io.ControlUnit.valid && internalCompletion
+        internalReplies.io.enq.bits.InternalFetchUnitSrc := io.ControlUnit.bits.ParentSrc
+        internalReplies.io.enq.bits.TileLinkSrc := io.ControlUnit.bits.baseReqSource
+        internalReplies.io.enq.bits.data := io.ControlUnit.bits.cacheLine
+        io.InternalFetchUnitReply <> internalReplies.io.deq
+        io.ControlUnit.ready := Mux(internalCompletion, internalReplies.io.enq.ready, !currentlyBeating)
+        val externalReplyFire = io.ControlUnit.fire && !internalCompletion
+        when (io.ControlUnit.valid) { assert(io.ControlUnit.bits.ParentSrc <= params.maxConfigs.U) }
         val toSend = Reg(new TLBundleD(tlInParams))
         val currentDataWire = WireInit(0.U(DataWidth.W))
         currentDataWire := replyCacheLine(DataWidth-1, 0) // get data
-        replyCacheLine := Mux(io.ControlUnit.fire, io.ControlUnit.bits.cacheLine, Mux(io.TLInD.fire, replyCacheLine >> DataWidth, replyCacheLine))
-        
-        replyToBaseReq := Mux(io.ControlUnit.fire, DescriptorToOutReq(io.ControlUnit.bits.baseReqSource), replyToBaseReq)
-        io.ControlUnit.ready := !currentlyBeating
+        replyCacheLine := Mux(externalReplyFire, io.ControlUnit.bits.cacheLine, Mux(io.TLInD.fire, replyCacheLine >> DataWidth, replyCacheLine))
+
+        replyToBaseReq := Mux(externalReplyFire, DescriptorToOutReq(io.ControlUnit.bits.baseReqSource), replyToBaseReq)
 
 
         when (io.ControlUnit.fire)
@@ -177,7 +211,7 @@ class TrapperRME(params: RelMemParams, tlInEdge: TLEdgeIn, tlOutEdge: TLEdgeOut,
           //  SynthesizePrintf("[TRAPPER] --> cache line from control unit. \n")
         }
 
-        currentlyBeating := Mux(currentlyBeating, !d_done, io.ControlUnit.fire)
+        currentlyBeating := Mux(currentlyBeating, !d_done, externalReplyFire)
 
 
        // since we modify the size to be bus width granularity, we set it back here
@@ -186,15 +220,13 @@ class TrapperRME(params: RelMemParams, tlInEdge: TLEdgeIn, tlOutEdge: TLEdgeOut,
         baseReqUpdated.size := 6.U
         
       
-        toSend := Mux(io.ControlUnit.fire, tlInEdge.AccessAck(replyToBaseReq, currentDataWire), toSend)
+        toSend := Mux(externalReplyFire, tlInEdge.AccessAck(replyToBaseReq, currentDataWire), toSend)
 
         currentRequest.bits := tlInEdge.AccessAck(replyToBaseReq, currentDataWire)
         currentRequest.valid := currentlyBeating
 
 
-        when (io.TLInA.fire) {
-          //  SynthesizePrintf("[TRAPPER] --> io.TLInA.fire\n")
-        }
+
         
         when (io.ControlUnit.fire)
         {

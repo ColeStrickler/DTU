@@ -17,10 +17,43 @@ case class ControlUnitRequestorPort(tlParams : TLBundleParameters) extends Bundl
     val ID = Output(UInt(tlParams.sourceBits.W))
 }
 
-case class ControlUnitTrapperPort(tlParams : TLBundleParameters, inMaxID: Int) extends Bundle 
+case class ControlUnitTrapperPort(tlParams : TLBundleParameters, inMaxID: Int, params: RelMemParams) extends Bundle
 {
     val baseReqSource = Output(UInt(log2Ceil(inMaxID).W))
+    val ParentSrc = Output(UInt(log2Ceil(1 + params.nFetchUnits).W))
     val cacheLine = Output(UInt(512.W))
+}
+
+case class PackerAllocationRequest(inMaxID: Int, params: RelMemParams) extends Bundle {
+    val baseID = UInt(log2Ceil(inMaxID).W)
+    val ParentSrc = UInt(log2Ceil(1 + params.nFetchUnits).W)
+    val first = Bool()
+    val last = Bool()
+    val expectedBytes = UInt(7.W)
+}
+
+// Reserve on the first accepted descriptor and finalize its count on the last.
+// Allocation.ready must depend on available slots, not Allocation.valid.
+class PackerAllocationGate(params: RelMemParams, inMaxID: Int, outMaxID: Int, config: Int) extends Module {
+    val io = IO(new Bundle {
+        val Request = Flipped(Decoupled(new RequestorFetchUnitPort(inMaxID, outMaxID, params)))
+        val Out = Decoupled(new RequestorFetchUnitPort(inMaxID, outMaxID, params))
+        val Allocation = Decoupled(new PackerAllocationRequest(inMaxID, params))
+    })
+    val first = io.Request.bits.descriptor.first
+    val last = io.Request.bits.descriptor.last
+    val canIssue = !(first || last) || io.Allocation.ready
+    io.Out.bits := io.Request.bits
+    io.Out.valid := io.Request.valid && canIssue
+    io.Request.ready := io.Out.ready && canIssue
+    io.Allocation.bits.baseID := io.Request.bits.descriptor.baseID
+    io.Allocation.bits.ParentSrc := io.Request.bits.descriptor.ParentSrc
+    io.Allocation.bits.first := first
+    io.Allocation.bits.last := last
+    io.Allocation.bits.expectedBytes := io.Request.bits.descriptor.expectedBytes
+    io.Allocation.valid := io.Out.fire && (first || last)
+    when (io.Request.valid) { assert(io.Request.bits.descriptor.config === config.U) }
+    assert(io.Allocation.fire === (io.Request.fire && (first || last)))
 }
 
 
@@ -49,8 +82,10 @@ class ControlUnitRME(params: RelMemParams, tlOutEdge: TLEdgeOut, tlCachedEdge: T
         val FetchUnitPort = Flipped(Decoupled(
             FetchUnitControlPort(tlParams, inMaxID, outMaxID, dataRegWidth, params = params)))
         // Two independent response-buffer queries for every config; queries never allocate.
-        val PackerAdmission = Flipped(Vec(params.maxConfigs, Vec(2, new PackerAdmissionQuery(inMaxID))))
-        val TrapperPort = Decoupled(ControlUnitTrapperPort(tlParams, inMaxID))
+        val PackerAdmission = Flipped(Vec(params.maxConfigs, Vec(2, new PackerAdmissionQuery(inMaxID, params))))
+        val PackerAllocation = Flipped(Vec(params.maxConfigs,
+            Decoupled(new PackerAllocationRequest(inMaxID, params))))
+        val TrapperPort = Decoupled(ControlUnitTrapperPort(tlParams, inMaxID, params))
         val PackerRetired = Output(UInt(math.max(1, log2Ceil(params.maxConfigs)).W))
     }).suggestName(s"ctrlrio_$instance")
 
@@ -58,9 +93,10 @@ class ControlUnitRME(params: RelMemParams, tlOutEdge: TLEdgeOut, tlCachedEdge: T
         Seq.fill(count)(Module(new PackerRME(params, inMaxID, outMaxID)))
     }
     val extractor = Module(new ColumnExtractor(params, inMaxID, outMaxID))
-    val completed = Module(new RRArbiter(new PackerTrapperIO(inMaxID), params.packerCounts.sum))
+    val completed = Module(new RRArbiter(new PackerTrapperIO(inMaxID, params), params.packerCounts.sum))
     val inputConfig = io.FetchUnitPort.bits.reqTableEntry.descriptor.config
     val inputBaseID = io.FetchUnitPort.bits.reqTableEntry.descriptor.baseID
+    val inputParentSrc = io.FetchUnitPort.bits.reqTableEntry.descriptor.ParentSrc
     val inputSlot = WireDefault(0.U(math.max(1, log2Ceil(params.packerCounts.sum)).W))
     val extractionSlot = RegEnable(inputSlot, io.FetchUnitPort.fire)
     io.FetchUnitPort.ready := false.B
@@ -77,35 +113,53 @@ class ControlUnitRME(params: RelMemParams, tlOutEdge: TLEdgeOut, tlCachedEdge: T
         val count = packers.size
         val active = RegInit(VecInit(Seq.fill(count)(false.B)))
         val baseIDs = Reg(Vec(count, UInt(log2Ceil(inMaxID).W)))
+        val parentSources = Reg(Vec(count, UInt(log2Ceil(1 + params.nFetchUnits).W)))
         val free = VecInit(active.map(a => !a))
-        def matches(baseID: UInt): Vec[Bool] =
-            VecInit((0 until count).map(i => active(i) && baseIDs(i) === baseID))
-        def canAccept(baseID: UInt): Bool = {
-            val hit = matches(baseID)
+        def matches(baseID: UInt, parentSrc: UInt): Vec[Bool] =
+            VecInit((0 until count).map(i =>
+                active(i) && baseIDs(i) === baseID && parentSources(i) === parentSrc))
+        def canAccept(baseID: UInt, parentSrc: UInt): Bool = {
+            val hit = matches(baseID, parentSrc)
             val packerReady = VecInit(packers.map(_.io.ColExtractor.ready))
-            extractor.io.CtrlUnit.ready && Mux(hit.asUInt.orR,
-                packerReady(PriorityEncoder(hit)), free.asUInt.orR)
+            extractor.io.CtrlUnit.ready && hit.asUInt.orR && packerReady(PriorityEncoder(hit))
         }
-        io.PackerAdmission(config).foreach(q => q.ready := canAccept(q.baseID))
+        val allocation = io.PackerAllocation(config)
+        val allocationSlot = PriorityEncoder(free)
+        val allocationHit = matches(allocation.bits.baseID, allocation.bits.ParentSrc)
+        val updateSlot = Mux(allocation.bits.first, allocationSlot, PriorityEncoder(allocationHit))
+        // An identity remains reserved through completion backpressure. A new
+        // request with that identity must wait for the previous reply to retire.
+        allocation.ready := Mux(allocation.bits.first,
+            free.asUInt.orR && !allocationHit.asUInt.orR, allocationHit.asUInt.orR)
+        when (allocation.fire) {
+            assert(allocation.bits.ParentSrc <= params.maxConfigs.U)
+            assert(allocation.bits.first || allocation.bits.last)
+            when (!allocation.bits.first) { assert(PopCount(allocationHit) === 1.U) }
+        }
+        io.PackerAdmission(config).foreach(q => q.ready := canAccept(q.baseID, q.ParentSrc))
 
-        val hit = matches(inputBaseID)
-        val slot = Mux(hit.asUInt.orR, PriorityEncoder(hit), PriorityEncoder(free))
+        val hit = matches(inputBaseID, inputParentSrc)
+        val slot = PriorityEncoder(hit)
         val selected = inputConfig === config.U
         val accepted = selected && io.FetchUnitPort.fire
         when (selected) {
-            io.FetchUnitPort.ready := canAccept(inputBaseID)
-            extractor.io.CtrlUnit.valid := io.FetchUnitPort.valid && canAccept(inputBaseID)
+            io.FetchUnitPort.ready := canAccept(inputBaseID, inputParentSrc)
+            extractor.io.CtrlUnit.valid := io.FetchUnitPort.valid && canAccept(inputBaseID, inputParentSrc)
             inputSlot := params.packerCounts.take(config).sum.U +& slot
         }
         when (accepted) {
-            assert(hit.asUInt.orR || free.asUInt.orR)
+            assert(PopCount(hit) === 1.U)
         }
         for ((packer, slotIndex) <- packers.zipWithIndex) {
             val globalSlot = params.packerCounts.take(config).sum + slotIndex
-            when (accepted && !hit.asUInt.orR && slot === slotIndex.U) {
+            when (allocation.fire && allocation.bits.first && allocationSlot === slotIndex.U) {
                 active(slotIndex) := true.B
-                baseIDs(slotIndex) := inputBaseID
+                baseIDs(slotIndex) := allocation.bits.baseID
+                parentSources(slotIndex) := allocation.bits.ParentSrc
             }
+            // A first-and-last descriptor targets the newly reserved slot directly.
+            packer.io.ExpectedBytes.valid := allocation.fire && allocation.bits.last && updateSlot === slotIndex.U
+            packer.io.ExpectedBytes.bits := allocation.bits.expectedBytes
             packer.io.ColExtractor.bits := extractor.io.Packer.bits
             packer.io.ColExtractor.valid := extractor.io.Packer.valid && extractionSlot === globalSlot.U
             when (extractionSlot === globalSlot.U) {
@@ -117,12 +171,14 @@ class ControlUnitRME(params: RelMemParams, tlOutEdge: TLEdgeOut, tlCachedEdge: T
                 assert(active(slotIndex))
                 assert(extractor.io.Packer.bits.descriptorIn.config === config.U)
                 assert(baseIDs(slotIndex) === extractor.io.Packer.bits.descriptorIn.baseID)
+                assert(parentSources(slotIndex) === extractor.io.Packer.bits.descriptorIn.ParentSrc)
             }
         }
     }
     when (io.FetchUnitPort.valid) { assert(inputConfig < params.maxConfigs.U) }
     io.TrapperPort.valid := completed.io.out.valid
     io.TrapperPort.bits.baseReqSource := completed.io.out.bits.BaseReqSrc
+    io.TrapperPort.bits.ParentSrc := completed.io.out.bits.ParentSrc
     io.TrapperPort.bits.cacheLine := completed.io.out.bits.PackedLine
     completed.io.out.ready := io.TrapperPort.ready
     val packerConfigs = VecInit(params.packerCounts.zipWithIndex.flatMap { case (count, config) =>

@@ -24,26 +24,33 @@ case class ReqTicketInfo(reqIndexCount : Int, ticketWidth: Int) extends Bundle
 }
 
 object DESTINATION extends ChiselEnum {
-  val CONTROL_UNIT, PREFETCH_UNIT = Value
+  val CONTROL_UNIT, PREFETCH_UNIT, COMPOSITION = Value
 }
 
 case class RequestDescriptor(inMaxID:Int, outmaxID : Int, params: RelMemParams = RelMemParams()) extends Bundle
 {
+    val srcBits = log2Ceil(1 + params.nFetchUnits)
     val config = UInt(math.max(1, log2Ceil(params.maxConfigs)).W)
     val baseID = UInt(log2Ceil(inMaxID).W)
     val requestPlacement = UInt(7.W) // max of 64 places if we are doing 1 byte at a time selection
+    val first = Bool() // first emitted descriptor for this parent request
+    val last = Bool() // last emitted descriptor, including sparse composed requests
+    val expectedBytes = UInt(7.W) // final packed byte count when last is true
     val done  = Bool()
     val dst = DESTINATION()
     val addr = UInt(log2Ceil((BigInt(1) << 47)).W)
     val size = UInt(3.W) // hardcode for max of 8 for now
+    val ParentSrc = Output(UInt(srcBits.W))
   //  val ticket = UInt(16.W)
 }
 
 
 case class TrapperReq(params : TLBundleParameters, relmemParams : RelMemParams) extends Bundle
 {
+    val srcBits = log2Ceil(1 + relmemParams.nFetchUnits)
     val BaseRequest = Output(new TLBundleA(params))
     val configMatch = Output(UInt(log2Ceil(relmemParams.maxConfigs).W))
+    val src = Output(UInt(srcBits.W))
    // val ticket = Output(UInt(16.W))
 }
 
@@ -96,6 +103,12 @@ class RequestorRME(params: RelMemParams, tlInEdge : TLEdge, tlOutEdge: TLEdge, t
             // Fetch Unit Port
             val FetchUnit = Decoupled(new RequestorFetchUnitPort(inMaxID, outMaxID, params))
             val first = Output(Bool())
+            val DescriptorClientRequest = Decoupled(new DescriptorServerRequestState(params))
+            val DescriptorServerResponse = Flipped(Decoupled(new DescriptorServerRequestResponse(params, 16)))
+
+
+
+
             //val done = Output(Bool())
             //val FetchReq = Decoupled(Output(new TLBundleA(tlInParams)))
             //val isBaseRequest = Output(Bool())
@@ -131,7 +144,7 @@ class RequestorRME(params: RelMemParams, tlInEdge : TLEdge, tlOutEdge: TLEdge, t
             Idle => ready to receive incoming requests
             Active => generating new modified requests based on config to send to fetch unit
         */
-        val active :: idle :: Nil = Enum(2)
+        val idle :: queryDescriptors :: waitDescriptors :: active :: Nil = Enum(4)
         val stateReg = RegInit(idle)
         val requestQueue = Module(new Queue(TrapperReq(tlInParams, params), 16, flow=true))
         val outQueue = Module(new Queue(new RequestorFetchUnitPort(inMaxID, outMaxID, params), 16, flow=false)) // prevent stalls
@@ -172,13 +185,14 @@ class RequestorRME(params: RelMemParams, tlInEdge : TLEdge, tlOutEdge: TLEdge, t
         // This should give us the total size in bytes we need to grab
         val TotalCacheLinesNeeded = RegInit(0.U(8.W))
         val TotalCacheLinesSent = RegInit(0.U(4.W))
-
+        val src_descriptor = RegInit(0.U(log2Ceil(params.nFetchUnits+1).W))
         val nDescriptors = RegInit(0.U(8.W))
         nDescriptors := 64.U(7.W) >> io.Config.ColumnWidths
         val backingEphemeralRegionStart = RegInit(0.U(47.W))
         val requestOffset = RegInit(0.U(maxRMEOffsetBitWidth.W))
         backingEphemeralRegionStart := Mux(requestQueue.io.deq.fire, EphemeralRegionConfig_Start, backingEphemeralRegionStart)
         requestOffset := Mux(requestQueue.io.deq.fire, newReqOffset, requestOffset)
+        src_descriptor := Mux(requestQueue.io.deq.fire, requestQueue.io.deq.bits.src, src_descriptor)
         when (requestQueue.io.deq.fire)
         {
             //SynthesizePrintf("newReqOffset 0x%x\n", newReqOffset)
@@ -186,6 +200,7 @@ class RequestorRME(params: RelMemParams, tlInEdge : TLEdge, tlOutEdge: TLEdge, t
 
         //row := requestRow
         val nDescriptorsSent = RegInit(0.U(8.W))
+        val emittedBytes = RegInit(0.U(7.W))
         //val nSentForProcessing = RegInit(0.U(8.W))
         val sentAddrAGU = RegInit(false.B)
         
@@ -212,20 +227,22 @@ class RequestorRME(params: RelMemParams, tlInEdge : TLEdge, tlOutEdge: TLEdge, t
         requestQueue.io.deq.ready := readyNextReq // start new requests when all of old ones have been sent
 
 
-        //id_allocator.io.retireID.bits := io.ControlUnit.bits.retireID // Control unit will retire IDs
-        //id_allocator.io.retireID.valid := io.ControlUnit.valid
-        //io.ControlUnit.ready := id_allocator.io.retireID.ready
-        //id_allocator.io.newID.ready := false.B
-        
-
 
         outQueue.io.enq.bits := 0.U.asTypeOf(new RequestorFetchUnitPort(inMaxID, outMaxID, params))
         outQueue.io.enq.valid := false.B
 
+        io.DescriptorClientRequest.valid := false.B
+        io.DescriptorClientRequest.bits := 0.U.asTypeOf(io.DescriptorClientRequest.bits)
+        io.DescriptorServerResponse.ready := stateReg === waitDescriptors
+
         io.FetchUnit.bits := outQueue.io.deq.bits
         io.FetchUnit.valid := outQueue.io.deq.valid
         outQueue.io.deq.ready := io.FetchUnit.ready
-        io.first := io.FetchUnit.bits.descriptor.requestPlacement === 0.U
+
+        val nExtractDesc = 16
+        val composedDescriptorValid = RegInit(VecInit(Seq.fill(nExtractDesc)(false.B)))
+
+        io.first := io.FetchUnit.bits.descriptor.first
         
         //io.agu.doGen.bits := false.B
         //io.agu.doGen.valid := false.B
@@ -259,15 +276,22 @@ class RequestorRME(params: RelMemParams, tlInEdge : TLEdge, tlOutEdge: TLEdge, t
           //  SynthesizePrintf("[REQUESTOR] valid request cannot be sent to fetch units\n")
         }
 
-       
+
+
 
         switch(stateReg)
         {
             is (idle)
             {
                 nDescriptorsSent := 0.U
+                emittedBytes := 0.U
                // nSentForProcessing := 0.U    
-                stateReg := Mux(requestQueue.io.deq.fire, active, idle)
+                
+                
+                stateReg := Mux(requestQueue.io.deq.fire, Mux(io.Config.Composed(config), queryDescriptors, active), idle)
+
+
+
                 baseRequest := requestQueue.io.deq.bits.BaseRequest
                // currentTicket := requestQueue.io.deq.bits.ticket
                 io.agu.offsetAddrFromBase.valid := false.B
@@ -275,6 +299,43 @@ class RequestorRME(params: RelMemParams, tlInEdge : TLEdge, tlOutEdge: TLEdge, t
                // io.agu.doGen.bits := false.B
                 sentAddrAGU := false.B // i think we can go directly to onm,
             }
+            is (queryDescriptors) {
+                val fetchUnitID = src_descriptor
+                val tableSlot   = baseRequest.source
+
+                io.DescriptorClientRequest.valid := true.B
+                io.DescriptorClientRequest.bits.TargetServer :=
+                    io.Config.ComposedTarget(config)
+                io.DescriptorClientRequest.bits.FetchUnitDescriptorLoc := tableSlot
+                io.DescriptorClientRequest.bits.ClientID := config.U
+
+                when (io.DescriptorClientRequest.fire) {
+                    assert(fetchUnitID < params.maxConfigs.U)
+                    assert(fetchUnitID === io.Config.ComposedTarget(config))
+                }
+
+                stateReg := Mux(
+                    io.DescriptorClientRequest.fire,
+                    waitDescriptors,
+                    queryDescriptors
+                )
+            }
+
+            is (waitDescriptors)
+            {
+                stateReg := Mux(io.DescriptorServerResponse.fire, active, waitDescriptors)
+                // okay now we need to cache the incoming data, and use this inside active
+                val extractionValid = io.DescriptorServerResponse.bits.extractionDescriptorsValid
+
+                when(io.DescriptorServerResponse.fire) {
+                    composedDescriptorValid := Mux(
+                        extractionValid.asUInt === 0.U,
+                        VecInit(Seq.tabulate(extractionValid.length)(i => (i == 0).B)),
+                        extractionValid
+                    )
+                }
+            }
+
             is (active)
             {
                 /*
@@ -286,29 +347,6 @@ class RequestorRME(params: RelMemParams, tlInEdge : TLEdge, tlOutEdge: TLEdge, t
                 io.agu.offsetAddrFromBase.bits := requestOffset
                // SynthesizePrintf("SentAddrAgu %d\n", sentAddrAGU)
 
-
-
-
-
-                //io.agu.doGen.valid := (nSentForProcessing < nDescriptors)
-                //io.agu.doGen.bits := true.B
-                //agu.module.io.doGen.fire
-                //agu.module.io.offset.fire
-                        
-      
-                //SynthesizePrintf("[REQUESTOR] baseRequest.address 0x%x\n", baseRequest.address)
-
-
-                // Adjust discards based on whether front or back half is being packed
-
-                //val P_i_j = io.agu.offset.bits
-                //val R_i_j = (P_i_j / 8.U(32.W)) * busWidth
-                //val nBeats = divideCeil((P_i_j % busWidth) + io.Config.ColumnWidths, 8.U(60.W))
-                //val sizeField = OHToUInt(nBeats * 8.U) // need to check this, this should usually turn out fine with col size < 16
-                //val discardFront = P_i_j % busWidth
-                //val busAlignment = ((P_i_j + io.Config.ColumnWidths) % busWidth)
-                //val discardBack = (R_i_j + nBeats*busWidth - (P_i_j + io.Config.ColumnWidths))//Mux(io.Config.ColumnWidths < 8.U, busWidth - busAlignment, busAlignment) 
-                
                 val P_i_j = io.agu.offset.bits
                 val R_i_j = (P_i_j >> 3) * 8.U
 
@@ -328,13 +366,6 @@ class RequestorRME(params: RelMemParams, tlInEdge : TLEdge, tlOutEdge: TLEdge, t
                 val sizeField = 6.U //sizeTransaction // need to check this, this should usually turn out fine with col size < 16
                 val discardFront = discard
                 val busAlignment = ((P_i_j + io.Config.ColumnWidths) % busWidth)
-                
-                
-                
-               // val discardBack = (R_i_j + (nBeats << 3) - (P_i_j + io.Config.ColumnWidths)) //Mux(io.Config.ColumnWidths < 8.U, busWidth - busAlignment, busAlignment)
-
-
-
 
 
                 /*
@@ -359,15 +390,19 @@ class RequestorRME(params: RelMemParams, tlInEdge : TLEdge, tlOutEdge: TLEdge, t
                 sendRequest.bits.size := sizeField
                 sendRequest.valid := true.B // i think since we switch states we can always set this valid
                 
-
-               // id_allocator.io.newID.ready := outQueue.io.enq.ready && io.agu.offset.valid // we should then fire, claim id and advance
                 val descriptorOut = Wire(RequestDescriptor(inMaxID, outMaxID, params))
                 descriptorOut.baseID := baseRequest.source
                 descriptorOut.requestPlacement := nDescriptorsSent
+                descriptorOut.first := nDescriptorsSent === Mux(
+                    io.Config.Composed(config), PriorityEncoder(composedDescriptorValid), 0.U)
+                val lastComposedPosition = (nExtractDesc - 1).U - PriorityEncoder(Reverse(composedDescriptorValid.asUInt))
+                descriptorOut.last := nDescriptorsSent === Mux(
+                    io.Config.Composed(config), lastComposedPosition, nDescriptors - 1.U)
+                descriptorOut.expectedBytes := emittedBytes + (1.U(7.W) << extract_size)
                 descriptorOut.done := done
                 descriptorOut.dst := DESTINATION.CONTROL_UNIT
                 descriptorOut.config := config.U
-                //descriptorOut.zero := io.agu.zero
+                descriptorOut.ParentSrc := src_descriptor
                 descriptorOut.addr := addr_desc_out + backingEphemeralRegionStart
                 val extractionDescriptorOut = Wire(ExtractionDescriptor(4))
                 extractionDescriptorOut.start := start 
@@ -377,16 +412,13 @@ class RequestorRME(params: RelMemParams, tlInEdge : TLEdge, tlOutEdge: TLEdge, t
 
 
 
-                //descriptorOut.ticket := currentTicket
-               // assert(nBeats > 0.U && nBeats <= 5.U)
-
                 outQueue.io.enq.bits.descriptor := descriptorOut
                 outQueue.io.enq.bits.extractionDescriptor := extractionDescriptorOut
 
-                //outQueue.io.enq.valid :=  sendRequest.valid && id_allocator.io.newID.fire && io.agu.offset.fire
-                //io.agu.offset.ready := sendRequest.valid && id_allocator.io.newID.valid && outQueue.io.enq.ready
-                outQueue.io.enq.valid :=  sendRequest.valid && io.agu.offset.fire
-                io.agu.offset.ready := sendRequest.valid && outQueue.io.enq.ready
+                val keepDescriptor = !io.Config.Composed(config) || composedDescriptorValid(nDescriptorsSent)
+                outQueue.io.enq.valid := sendRequest.valid && io.agu.offset.valid && keepDescriptor
+                // Skipped descriptors consume their AGU offset even when the queue is full.
+                io.agu.offset.ready := sendRequest.valid && (!keepDescriptor || outQueue.io.enq.ready)
 
                 when (io.agu.offset.fire)
                 {
@@ -401,6 +433,7 @@ class RequestorRME(params: RelMemParams, tlInEdge : TLEdge, tlOutEdge: TLEdge, t
 
                 when (outQueue.io.enq.fire)
                 {
+                    emittedBytes := descriptorOut.expectedBytes
                     //assert(baseRequest.address >= (params.rmeaddress - params.rmeShift).U && baseRequest.address <= (params.rmeaddress - params.rmeShift + params.rmeAddressSize).U)
                    // SynthesizePrintf("outQueue.io.enq.fire %d/%d\n", nDescriptorsSent, nDescriptors)
                     //SynthesizePrintf("[REQUESTOR] size %d, P_i_j %d, R_i_j %d\n", sizeField, P_i_j, R_i_j)
@@ -410,12 +443,11 @@ class RequestorRME(params: RelMemParams, tlInEdge : TLEdge, tlOutEdge: TLEdge, t
                     //SynthesizePrintf("[REQUESTOR] nSentForProcessing %d\n", nSentForProcessing)
                 }
 
+                // This counts processed positions, including descriptors skipped by the mask.
+                nDescriptorsSent := nDescriptorsSent + io.agu.offset.fire
 
-                //nSentForProcessing := nSentForProcessing + io.agu.doGen.fire
-                nDescriptorsSent := nDescriptorsSent + outQueue.io.enq.fire
+                stateReg := Mux(nDescriptorsSent === nDescriptors - 1.U && io.agu.offset.fire, idle, stateReg)
 
-                stateReg := Mux(nDescriptorsSent === nDescriptors - 1.U && outQueue.io.enq.fire, idle, stateReg)
-                //io.done := c
             }
         }
         

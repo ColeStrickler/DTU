@@ -245,6 +245,8 @@ class PreFetchUnitRME(params: RelMemParams, tlInEdge : TLEdge, tlOutEdge: TLEdge
       descriptor := 0.U.asTypeOf(descriptor)
       descriptor.requestPlacement := config.U
       descriptor.dst := DESTINATION.PREFETCH_UNIT
+      // Metadata reads originate locally and retain the ordinary memory path.
+      descriptor.ParentSrc := params.maxConfigs.U
       descriptor.addr := addr
       descriptor.size := 6.U
       descriptor.config := config.U
