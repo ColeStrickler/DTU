@@ -14,6 +14,7 @@ import os.stat
 import agu.AGUTop
 import agu.AGUParams2
 import agu.ShiftDivider
+import midas.targetutils.SynthesizePrintf
 
 
 case class ReqTicketInfo(reqIndexCount : Int, ticketWidth: Int) extends Bundle
@@ -79,6 +80,9 @@ case class RequestorAGUPort(bitwidth : Int = 32) extends Bundle
     val offsetAddrFromBase = Decoupled(UInt(bitwidth.W))    // input
     val offset = Flipped(Decoupled(UInt(bitwidth.W)))       // output
     val data_size = Output(UInt(8.W))                       // used by agu
+    val extractionDescriptorsValid = Output(Vec(16, Bool()))
+    val isComposed = Output(Bool())
+
 }
 
 
@@ -181,7 +185,6 @@ class RequestorRME(params: RelMemParams, tlInEdge : TLEdge, tlOutEdge: TLEdge, t
 //                 requestQueue.io.deq.bits.configMatch)
         }
 
-
         // This should give us the total size in bytes we need to grab
         val TotalCacheLinesNeeded = RegInit(0.U(8.W))
         val TotalCacheLinesSent = RegInit(0.U(4.W))
@@ -241,6 +244,10 @@ class RequestorRME(params: RelMemParams, tlInEdge : TLEdge, tlOutEdge: TLEdge, t
 
         val nExtractDesc = 16
         val composedDescriptorValid = RegInit(VecInit(Seq.fill(nExtractDesc)(false.B)))
+        val remainingComposedDescriptors = RegInit(0.U(nExtractDesc.W))
+
+        io.agu.extractionDescriptorsValid := composedDescriptorValid
+        io.agu.isComposed := io.Config.Composed(config)
 
         io.first := io.FetchUnit.bits.descriptor.first
         
@@ -328,11 +335,13 @@ class RequestorRME(params: RelMemParams, tlInEdge : TLEdge, tlOutEdge: TLEdge, t
                 val extractionValid = io.DescriptorServerResponse.bits.extractionDescriptorsValid
 
                 when(io.DescriptorServerResponse.fire) {
-                    composedDescriptorValid := Mux(
+                    val effectiveMask = Mux(
                         extractionValid.asUInt === 0.U,
                         VecInit(Seq.tabulate(extractionValid.length)(i => (i == 0).B)),
                         extractionValid
                     )
+                    composedDescriptorValid := effectiveMask
+                    remainingComposedDescriptors := effectiveMask.asUInt
                 }
             }
 
@@ -345,6 +354,7 @@ class RequestorRME(params: RelMemParams, tlInEdge : TLEdge, tlOutEdge: TLEdge, t
                 sentAddrAGU := Mux(sentAddrAGU, true.B, io.agu.offsetAddrFromBase.fire)
                 io.agu.offsetAddrFromBase.valid := !sentAddrAGU
                 io.agu.offsetAddrFromBase.bits := requestOffset
+
                // SynthesizePrintf("SentAddrAgu %d\n", sentAddrAGU)
 
                 val P_i_j = io.agu.offset.bits
@@ -360,7 +370,8 @@ class RequestorRME(params: RelMemParams, tlInEdge : TLEdge, tlOutEdge: TLEdge, t
 
 
                 val extract_size = io.Config.ColumnWidths // --> hardcode for now!
-                val placement = nDescriptorsSent
+                // The AGU emits only selected positions, in increasing mask-bit order.
+                val placement = Mux(io.Config.Composed(config), PriorityEncoder(remainingComposedDescriptors), nDescriptorsSent)
 
 
                 val sizeField = 6.U //sizeTransaction // need to check this, this should usually turn out fine with col size < 16
@@ -371,8 +382,9 @@ class RequestorRME(params: RelMemParams, tlInEdge : TLEdge, tlOutEdge: TLEdge, t
                 /*
                     Detection logic for when we have data items that can overlap a cache line
                 */
-                val isFirst = nDescriptorsSent === 0.U
-                val isLast = nDescriptorsSent === nDescriptors - 1.U
+                val isFirst = placement === Mux(io.Config.Composed(config), PriorityEncoder(composedDescriptorValid), 0.U)
+                val lastComposedPosition = (nExtractDesc - 1).U - PriorityEncoder(Reverse(composedDescriptorValid.asUInt))
+                val isLast = placement === Mux(io.Config.Composed(config), lastComposedPosition, nDescriptors - 1.U)
                 val startAddr = backingEphemeralRegionStart + io.agu.offset.bits
                 val endAddr = startAddr + io.Config.ColumnWidths
                 val cacheLineEnd = (startAddr & ~(0x3F.U)) + 0x40.U
@@ -381,7 +393,7 @@ class RequestorRME(params: RelMemParams, tlInEdge : TLEdge, tlOutEdge: TLEdge, t
                 //val discardFrontEffective = Mux(isFrontHalf, discardFront, 0.U)
                 //val discardBackEffective  = Mux(isFrontHalf, 0.U, discardBack)
                 val done = Wire(Bool())
-                done := nDescriptorsSent === nDescriptors - 1.U && outQueue.io.enq.fire
+                done := isLast && outQueue.io.enq.fire
 
 
                 val sendRequest = Wire(Valid(new TLBundleA(tlOutParams)))
@@ -392,12 +404,9 @@ class RequestorRME(params: RelMemParams, tlInEdge : TLEdge, tlOutEdge: TLEdge, t
                 
                 val descriptorOut = Wire(RequestDescriptor(inMaxID, outMaxID, params))
                 descriptorOut.baseID := baseRequest.source
-                descriptorOut.requestPlacement := nDescriptorsSent
-                descriptorOut.first := nDescriptorsSent === Mux(
-                    io.Config.Composed(config), PriorityEncoder(composedDescriptorValid), 0.U)
-                val lastComposedPosition = (nExtractDesc - 1).U - PriorityEncoder(Reverse(composedDescriptorValid.asUInt))
-                descriptorOut.last := nDescriptorsSent === Mux(
-                    io.Config.Composed(config), lastComposedPosition, nDescriptors - 1.U)
+                descriptorOut.requestPlacement := placement
+                descriptorOut.first := isFirst
+                descriptorOut.last := isLast
                 descriptorOut.expectedBytes := emittedBytes + (1.U(7.W) << extract_size)
                 descriptorOut.done := done
                 descriptorOut.dst := DESTINATION.CONTROL_UNIT
@@ -415,20 +424,12 @@ class RequestorRME(params: RelMemParams, tlInEdge : TLEdge, tlOutEdge: TLEdge, t
                 outQueue.io.enq.bits.descriptor := descriptorOut
                 outQueue.io.enq.bits.extractionDescriptor := extractionDescriptorOut
 
-                val keepDescriptor = !io.Config.Composed(config) || composedDescriptorValid(nDescriptorsSent)
-                outQueue.io.enq.valid := sendRequest.valid && io.agu.offset.valid && keepDescriptor
-                // Skipped descriptors consume their AGU offset even when the queue is full.
-                io.agu.offset.ready := sendRequest.valid && (!keepDescriptor || outQueue.io.enq.ready)
+                outQueue.io.enq.valid := sendRequest.valid && io.agu.offset.valid
+                io.agu.offset.ready := sendRequest.valid && outQueue.io.enq.ready
 
                 when (io.agu.offset.fire)
                 {
-//                     SynthesizePrintf(
-//                         "[DTU-TRACE descriptor] aguOffset=0x%x fetchAddr=0x%x trappedAddr=0x%x source=%d config=%d\n",
-//                         io.agu.offset.bits,
-//                         descriptorOut.addr,
-//                         baseRequest.address,
-//                         descriptorOut.baseID,
-//                         config.U)
+                    SynthesizePrintf("AGU.fire 0x%x\n", io.agu.offset.bits)
                 }
 
                 when (outQueue.io.enq.fire)
@@ -443,10 +444,13 @@ class RequestorRME(params: RelMemParams, tlInEdge : TLEdge, tlOutEdge: TLEdge, t
                     //SynthesizePrintf("[REQUESTOR] nSentForProcessing %d\n", nSentForProcessing)
                 }
 
-                // This counts processed positions, including descriptors skipped by the mask.
+                // Advance only on an emitted address; no cycles are spent on mask holes.
                 nDescriptorsSent := nDescriptorsSent + io.agu.offset.fire
+                when (io.agu.offset.fire && io.Config.Composed(config)) {
+                    remainingComposedDescriptors := remainingComposedDescriptors & (remainingComposedDescriptors - 1.U)
+                }
 
-                stateReg := Mux(nDescriptorsSent === nDescriptors - 1.U && io.agu.offset.fire, idle, stateReg)
+                stateReg := Mux(isLast && io.agu.offset.fire, idle, stateReg)
 
             }
         }
