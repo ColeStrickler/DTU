@@ -259,7 +259,15 @@ class FetchUnitRME(params: RelMemParams, tlOutEdge: TLEdgeOut, cachedRegionEdge:
 
         def GetCoalesceVec(incomingDesc: RequestDescriptor) : Vec[Bool] = {
             VecInit(requestTable.zipWithIndex.map{ case (entry,i) =>
-                entry.active && !entry.frozen && (entry.descriptor.addr === incomingDesc.addr) && (incomingDesc.dst.asUInt === 0.U) && (entry.descriptor.dst.asUInt === 0.U) && (entry.descriptor.baseID === incomingDesc.baseID) && (entry.descriptor.ParentSrc === incomingDesc.ParentSrc) && !(receivingEntry === i.U && dataRegFull) && !(receivingEntry2 === i.U && dataReg2Full)
+                val sameRoute = entry.descriptor.dst === incomingDesc.dst &&
+                    (incomingDesc.dst === DESTINATION.CONTROL_UNIT ||
+                        (incomingDesc.dst === DESTINATION.COMPOSITION &&
+                            entry.descriptor.targetConfig === incomingDesc.targetConfig))
+                entry.active && !entry.frozen && sameRoute &&
+                    entry.descriptor.addr === incomingDesc.addr &&
+                    entry.descriptor.baseID === incomingDesc.baseID &&
+                    entry.descriptor.ParentSrc === incomingDesc.ParentSrc &&
+                    !(receivingEntry === i.U && dataRegFull) && !(receivingEntry2 === i.U && dataReg2Full)
             })
         }
 
@@ -485,7 +493,7 @@ class FetchUnitRME(params: RelMemParams, tlOutEdge: TLEdgeOut, cachedRegionEdge:
             // Retain the one-cycle directory decision until the request is accepted.
             val ReqIsToCache = Mux(firstWaitCycle, io.IncomingReqInCache, hasOutReqToCache)
             val ReqIsToTrapper = !ReqIsToCache &&
-                (descriptor.ParentSrc < params.maxConfigs.U || descriptor.dst === DESTINATION.COMPOSITION)
+                descriptor.dst === DESTINATION.COMPOSITION
             val requestSent = io.OutReq.fire || io.LLCOutReq.fire || io.TrapperOutReq.fire
             hasOutReqToCache := ReqIsToCache && !requestSent
             firstWaitCycle := false.B
@@ -500,6 +508,8 @@ class FetchUnitRME(params: RelMemParams, tlOutEdge: TLEdgeOut, cachedRegionEdge:
             // Preserve the parent's source in the table, but return this new
             // request to the fetch unit that owns its local TileLink source ID.
             io.TrapperOutReq.bits.InternalFetchUnitSrc := instance.U
+            io.TrapperOutReq.bits.isComposition := true.B
+            io.TrapperOutReq.bits.targetConfig := descriptor.targetConfig
             io.TrapperOutReq.bits.TLInA.opcode := TLMessages.Get
             io.TrapperOutReq.bits.TLInA.size := 6.U
             io.TrapperOutReq.bits.TLInA.source := outReqEntryToSend

@@ -39,6 +39,8 @@ case class RequestDescriptor(inMaxID:Int, outmaxID : Int, params: RelMemParams =
     val expectedBytes = UInt(7.W) // final packed byte count when last is true
     val done  = Bool()
     val dst = DESTINATION()
+    // Downstream Requestor, used only for COMPOSITION. config remains local.
+    val targetConfig = UInt(math.max(1, log2Ceil(params.maxConfigs)).W)
     val addr = UInt(log2Ceil((BigInt(1) << 47)).W)
     val size = UInt(3.W) // hardcode for max of 8 for now
     val ParentSrc = Output(UInt(srcBits.W))
@@ -52,6 +54,7 @@ case class TrapperReq(params : TLBundleParameters, relmemParams : RelMemParams) 
     val BaseRequest = Output(new TLBundleA(params))
     val configMatch = Output(UInt(log2Ceil(relmemParams.maxConfigs).W))
     val src = Output(UInt(srcBits.W))
+    val isComposition = Output(Bool())
    // val ticket = Output(UInt(16.W))
 }
 
@@ -189,6 +192,22 @@ class RequestorRME(params: RelMemParams, tlInEdge : TLEdge, tlOutEdge: TLEdge, t
         val TotalCacheLinesNeeded = RegInit(0.U(8.W))
         val TotalCacheLinesSent = RegInit(0.U(4.W))
         val src_descriptor = RegInit(0.U(log2Ceil(params.nFetchUnits+1).W))
+        // Incoming sparse work and outgoing composition are independent roles.
+        val incomingComposition = RegInit(false.B)
+        val outgoingComposition = RegInit(false.B)
+        val downstreamConfig = Reg(UInt(math.max(1, log2Ceil(params.maxConfigs)).W))
+        when (requestQueue.io.deq.fire) {
+            incomingComposition := requestQueue.io.deq.bits.isComposition
+            outgoingComposition := io.Config.Composed(config)
+            downstreamConfig := io.Config.ComposedTarget(config)
+            assert(requestQueue.io.deq.bits.configMatch === config.U)
+            when (requestQueue.io.deq.bits.isComposition) {
+                assert(requestQueue.io.deq.bits.src < params.maxConfigs.U)
+            }
+            when (io.Config.Composed(config)) {
+                assert(io.Config.ComposedTarget(config) < params.maxConfigs.U)
+            }
+        }
         val nDescriptors = RegInit(0.U(8.W))
         nDescriptors := 64.U(7.W) >> io.Config.ColumnWidths
         val backingEphemeralRegionStart = RegInit(0.U(47.W))
@@ -247,7 +266,7 @@ class RequestorRME(params: RelMemParams, tlInEdge : TLEdge, tlOutEdge: TLEdge, t
         val remainingComposedDescriptors = RegInit(0.U(nExtractDesc.W))
 
         io.agu.extractionDescriptorsValid := composedDescriptorValid
-        io.agu.isComposed := io.Config.Composed(config)
+        io.agu.isComposed := incomingComposition
 
         io.first := io.FetchUnit.bits.descriptor.first
         
@@ -295,7 +314,7 @@ class RequestorRME(params: RelMemParams, tlInEdge : TLEdge, tlOutEdge: TLEdge, t
                // nSentForProcessing := 0.U    
                 
                 
-                stateReg := Mux(requestQueue.io.deq.fire, Mux(io.Config.Composed(config), queryDescriptors, active), idle)
+                stateReg := Mux(requestQueue.io.deq.fire, Mux(requestQueue.io.deq.bits.isComposition, queryDescriptors, active), idle)
 
 
 
@@ -312,13 +331,12 @@ class RequestorRME(params: RelMemParams, tlInEdge : TLEdge, tlOutEdge: TLEdge, t
 
                 io.DescriptorClientRequest.valid := true.B
                 io.DescriptorClientRequest.bits.TargetServer :=
-                    io.Config.ComposedTarget(config)
+                    fetchUnitID
                 io.DescriptorClientRequest.bits.FetchUnitDescriptorLoc := tableSlot
                 io.DescriptorClientRequest.bits.ClientID := config.U
 
                 when (io.DescriptorClientRequest.fire) {
                     assert(fetchUnitID < params.maxConfigs.U)
-                    assert(fetchUnitID === io.Config.ComposedTarget(config))
                 }
 
                 stateReg := Mux(
@@ -371,7 +389,7 @@ class RequestorRME(params: RelMemParams, tlInEdge : TLEdge, tlOutEdge: TLEdge, t
 
                 val extract_size = io.Config.ColumnWidths // --> hardcode for now!
                 // The AGU emits only selected positions, in increasing mask-bit order.
-                val placement = Mux(io.Config.Composed(config), PriorityEncoder(remainingComposedDescriptors), nDescriptorsSent)
+                val placement = Mux(incomingComposition, PriorityEncoder(remainingComposedDescriptors), nDescriptorsSent)
 
 
                 val sizeField = 6.U //sizeTransaction // need to check this, this should usually turn out fine with col size < 16
@@ -382,9 +400,9 @@ class RequestorRME(params: RelMemParams, tlInEdge : TLEdge, tlOutEdge: TLEdge, t
                 /*
                     Detection logic for when we have data items that can overlap a cache line
                 */
-                val isFirst = placement === Mux(io.Config.Composed(config), PriorityEncoder(composedDescriptorValid), 0.U)
+                val isFirst = placement === Mux(incomingComposition, PriorityEncoder(composedDescriptorValid), 0.U)
                 val lastComposedPosition = (nExtractDesc - 1).U - PriorityEncoder(Reverse(composedDescriptorValid.asUInt))
-                val isLast = placement === Mux(io.Config.Composed(config), lastComposedPosition, nDescriptors - 1.U)
+                val isLast = placement === Mux(incomingComposition, lastComposedPosition, nDescriptors - 1.U)
                 val startAddr = backingEphemeralRegionStart + io.agu.offset.bits
                 val endAddr = startAddr + io.Config.ColumnWidths
                 val cacheLineEnd = (startAddr & ~(0x3F.U)) + 0x40.U
@@ -409,7 +427,8 @@ class RequestorRME(params: RelMemParams, tlInEdge : TLEdge, tlOutEdge: TLEdge, t
                 descriptorOut.last := isLast
                 descriptorOut.expectedBytes := emittedBytes + (1.U(7.W) << extract_size)
                 descriptorOut.done := done
-                descriptorOut.dst := DESTINATION.CONTROL_UNIT
+                descriptorOut.dst := Mux(outgoingComposition, DESTINATION.COMPOSITION, DESTINATION.CONTROL_UNIT)
+                descriptorOut.targetConfig := downstreamConfig
                 descriptorOut.config := config.U
                 descriptorOut.ParentSrc := src_descriptor
                 descriptorOut.addr := addr_desc_out + backingEphemeralRegionStart
@@ -446,7 +465,7 @@ class RequestorRME(params: RelMemParams, tlInEdge : TLEdge, tlOutEdge: TLEdge, t
 
                 // Advance only on an emitted address; no cycles are spent on mask holes.
                 nDescriptorsSent := nDescriptorsSent + io.agu.offset.fire
-                when (io.agu.offset.fire && io.Config.Composed(config)) {
+                when (io.agu.offset.fire && incomingComposition) {
                     remainingComposedDescriptors := remainingComposedDescriptors & (remainingComposedDescriptors - 1.U)
                 }
 

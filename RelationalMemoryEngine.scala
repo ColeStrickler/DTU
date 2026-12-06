@@ -452,6 +452,8 @@ class RME(params: RelMemParams)(implicit p: Parameters) extends LazyModule
     ))
 
     trapperInInternalArb.io.in(params.maxConfigs).bits.InternalFetchUnitSrc := (params.maxConfigs).U // set it to the highest so we can keep config bits inside request descriptors
+    trapperInInternalArb.io.in(params.maxConfigs).bits.isComposition := false.B
+    trapperInInternalArb.io.in(params.maxConfigs).bits.targetConfig := 0.U
     trapperInInternalArb.io.in(params.maxConfigs).bits.TLInA := dtu_cached_in_a.bits
     trapperInInternalArb.io.in(params.maxConfigs).valid := dtu_cached_in_a.valid
     dtu_cached_in_a.ready := trapperInInternalArb.io.in(params.maxConfigs).ready 

@@ -24,6 +24,8 @@ case class RMEConfigPortIO(params: RelMemParams) extends Bundle
     val EphemeralRegionConfig_Start = Output(Vec(params.maxConfigs, UInt(47.W))) 
     val EphemeralRegionConfig_Size = Output(Vec(params.maxConfigs, UInt(log2Ceil(params.rmeAddressSize).W))) 
     val EphemeralRegionConfig_PhysStart = Output(Vec(params.maxConfigs, UInt(47.W)))
+    // Outgoing transformation: generate COMPOSITION requests to ComposedTarget.
+    // Incoming sparse mode and return routing are carried by each request.
     val Composed = Output(Vec(params.maxConfigs, Bool()))
     val ComposedTarget = Output(Vec(params.maxConfigs, UInt(log2Ceil(params.maxConfigs).W)))
 }

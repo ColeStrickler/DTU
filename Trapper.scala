@@ -31,6 +31,8 @@ case class TrapperInboundRequestIO(tlInParams: TLBundleParameters, params: RelMe
 
     val TLInA = Input(new TLBundleA(tlInParams))
     val InternalFetchUnitSrc = Input(UInt(srcBits.W))
+    val isComposition = Input(Bool())
+    val targetConfig = Input(UInt(math.max(1, log2Ceil(params.maxConfigs)).W))
     /* 
         We can provisionally use the Src bits to say hey, we need to send this back to the cache, or an
         internal fetch unit
@@ -125,7 +127,12 @@ class TrapperRME(params: RelMemParams, tlInEdge: TLEdgeIn, tlOutEdge: TLEdgeOut,
         matchedConfig := 0.U
         val (mconfig, nhits) =  CheckConfigHit(io.InA.bits.TLInA.address)
 
-        matchedConfig := mconfig
+        // Explicit composition targets take precedence over address decoding.
+        matchedConfig := Mux(io.InA.bits.isComposition, io.InA.bits.targetConfig, mconfig)
+        when (io.InA.fire && io.InA.bits.isComposition) {
+            assert(io.InA.bits.targetConfig < params.maxConfigs.U)
+            assert(io.InA.bits.InternalFetchUnitSrc < params.maxConfigs.U)
+        }
         when (io.InA.fire)
         {
             
@@ -160,6 +167,7 @@ class TrapperRME(params: RelMemParams, tlInEdge: TLEdgeIn, tlOutEdge: TLEdgeOut,
         io.InA.ready := io.Requestor.trapperReq.ready
         io.Requestor.trapperReq.bits.BaseRequest := io.InA.bits.TLInA
         io.Requestor.trapperReq.bits.src := io.InA.bits.InternalFetchUnitSrc
+        io.Requestor.trapperReq.bits.isComposition := io.InA.bits.isComposition
         io.Requestor.trapperReq.bits.configMatch := matchedConfig
        // io.Requestor.trapperReq.bits.ticket := ticket_dispenser
 
