@@ -491,7 +491,11 @@ class FetchUnitRME(params: RelMemParams, tlOutEdge: TLEdgeOut, cachedRegionEdge:
             val descriptor = requestTable(outReqEntryToSend).descriptor
             // A directory hit takes precedence over internal/composition routing.
             // Retain the one-cycle directory decision until the request is accepted.
-            val ReqIsToCache = Mux(firstWaitCycle, io.IncomingReqInCache, hasOutReqToCache)
+            // Metadata backed by another DTU view must pass through the LLC
+            // even on a directory miss, so the cache can fetch the transformed line.
+            val metadataViewToCache = descriptor.dst === DESTINATION.PREFETCH_UNIT && toDTUCond
+            val ReqIsToCache = Mux(firstWaitCycle,
+                io.IncomingReqInCache || metadataViewToCache, hasOutReqToCache)
             val ReqIsToTrapper = !ReqIsToCache &&
                 descriptor.dst === DESTINATION.COMPOSITION
             val requestSent = io.OutReq.fire || io.LLCOutReq.fire || io.TrapperOutReq.fire
